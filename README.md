@@ -11,7 +11,9 @@ requester and keeps the receipts, and this module sees only handles.
 
 ## Roles
 
-One role, the custodian set, defaults to `bitcoin_wallet_ui`. There is no approver role.
+One role, the custodian set, defaults to the Bitcoin wallet app's backend, the core module
+`bitcoin_wallet_ui_backend`; the app's view is refused like any other caller. There is no approver
+role.
 
 | Who | Methods |
 |---|---|
@@ -26,10 +28,14 @@ headless CLI, write the file named by `caller_identity`'s `rolesFile`, then run
 `logosctl module reload bitcoin_wallet_backend`:
 
 ```json
-{"custodians": ["bitcoin_wallet_ui", "bitcoin_wallet_cli"]}
+{"custodians": ["bitcoin_wallet_ui_backend", "bitcoin_wallet_cli"]}
 ```
 
 A refused call answers exactly `{"ok":false,"error":"not authorized"}`.
+
+Upgrading from 0.2.0, whose app ran its backend in ui-host as `bitcoin_wallet_ui`: a `roles.json`
+that names `bitcoin_wallet_ui` is read as naming `bitcoin_wallet_ui_backend`, so the app stays the
+custodian. The file keeps the old name until `configure` writes it again.
 
 ## Opening a wallet
 
