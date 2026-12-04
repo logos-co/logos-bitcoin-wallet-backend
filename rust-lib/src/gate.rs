@@ -3,8 +3,13 @@
 
 use serde::Deserialize;
 
-/// The wallet app holds the custodian role until `configure` says otherwise.
-pub const DEFAULT_CUSTODIAN: &str = "bitcoin_wallet_ui";
+/// The wallet app's backend, which runs as a core module under this name, holds the custodian
+/// role until `configure` says otherwise. The app's view reaches the wallet only through it.
+pub const DEFAULT_CUSTODIAN: &str = "bitcoin_wallet_ui_backend";
+
+/// The name the app's backend had in ui-host, up to 0.2.0. A roles file written then names it,
+/// and is read as naming the backend, so an upgraded device keeps its custodian.
+pub const LEGACY_CUSTODIAN: &str = "bitcoin_wallet_ui";
 
 /// Every refusal, byte for byte; `json!` would sort the keys.
 pub const NOT_AUTHORIZED: &str = r#"{"ok":false,"error":"not authorized"}"#;
@@ -106,7 +111,8 @@ impl Roles {
         Ok(())
     }
 
-    /// Roles at load: no file means the defaults; an unreadable one means nobody.
+    /// Roles at load: no file means the defaults; an unreadable one means nobody. The app's old
+    /// name in a file from before reads as its backend's.
     pub fn from_file(contents: Option<&str>) -> Self {
         match contents {
             None => Self::default(),
@@ -115,7 +121,14 @@ impl Roles {
                 if r.configure(text).is_err() {
                     return Self { custodians: vec![] };
                 }
-                r
+                let mut custodians: Vec<String> = Vec::with_capacity(r.custodians.len());
+                for n in r.custodians {
+                    let n = if n == LEGACY_CUSTODIAN { DEFAULT_CUSTODIAN.to_string() } else { n };
+                    if !custodians.contains(&n) {
+                        custodians.push(n);
+                    }
+                }
+                Self { custodians }
             }
         }
     }
@@ -208,9 +221,19 @@ mod tests {
     #[test]
     fn defaults_admit_the_app_only() {
         let r = Roles::default();
-        assert!(custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui")));
+        assert!(custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui_backend")));
         assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_cli")));
         assert!(!custodian_admits("configure", &r, &m("some_dapp")));
+    }
+
+    // The app's backend, not its view: the view has no business calling the wallet directly.
+    #[test]
+    fn the_app_backend_not_its_view() {
+        let r = Roles::default();
+        assert!(custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui_backend")));
+        for who in [m("bitcoin_wallet_ui"), m("bitcoin_wallet_ui_backend_x"), m("bitcoin_wallet_ui_backends")] {
+            assert!(!custodian_admits("open_wallet", &r, &who), "{who:?}");
+        }
     }
 
     #[test]
@@ -223,12 +246,12 @@ mod tests {
         assert_eq!(r, Roles::default(), "a refused document leaves the roles in force");
         r.configure(r#"{"custodians":"bitcoin_wallet_cli"}"#).unwrap();
         assert_eq!(r.custodians, vec!["bitcoin_wallet_cli".to_string()]);
-        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui")), "the app was not restated");
+        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui_backend")), "the app was not restated");
         r.configure(r#"{"custodians":[" a ","a","",  "b"]}"#).unwrap();
         assert_eq!(r.custodians, vec!["a".to_string(), "b".to_string()], "trimmed, deduplicated, blanks dropped");
         r.configure("{}").unwrap();
         assert!(r.custodians.is_empty(), "an empty document is nobody");
-        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui")));
+        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui_backend")));
     }
 
     #[test]
@@ -258,16 +281,16 @@ mod tests {
     #[test]
     fn a_method_the_registry_does_not_name_is_refused_even_for_the_holder() {
         let r = Roles::default();
-        assert!(!custodian_admits("balances", &r, &m("bitcoin_wallet_ui")));
-        assert!(!custodian_admits("open_walet", &r, &m("bitcoin_wallet_ui")), "a typo fails closed");
-        assert!(!custodian_admits("approve_send", &r, &m("bitcoin_wallet_ui")), "approval is the signer app's");
+        assert!(!custodian_admits("balances", &r, &m("bitcoin_wallet_ui_backend")));
+        assert!(!custodian_admits("open_walet", &r, &m("bitcoin_wallet_ui_backend")), "a typo fails closed");
+        assert!(!custodian_admits("approve_send", &r, &m("bitcoin_wallet_ui_backend")), "approval is the signer app's");
     }
 
     #[test]
     fn the_requester_or_a_custodian_may_cancel() {
         let r = Roles::default();
         assert!(canceller_admits(&r, &m("some_dapp"), "some_dapp"));
-        assert!(canceller_admits(&r, &m("bitcoin_wallet_ui"), "some_dapp"));
+        assert!(canceller_admits(&r, &m("bitcoin_wallet_ui_backend"), "some_dapp"));
         assert!(!canceller_admits(&r, &m("other_dapp"), "some_dapp"));
         assert!(!canceller_admits(&r, &m("other_dapp"), ""), "a send with no requester is the custodian's");
     }
@@ -282,6 +305,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    // A device that ran the app up to 0.2.0 may keep a roles file naming the view, the CLI's
+    // enrolment for one: read, it names the backend, so the upgraded app is not locked out.
+    #[test]
+    fn a_roles_file_from_before_names_the_backend() {
+        let r = Roles::from_file(Some(r#"{"custodians":["bitcoin_wallet_ui","bitcoin_wallet_cli"]}"#));
+        assert_eq!(r.custodians, vec!["bitcoin_wallet_ui_backend".to_string(), "bitcoin_wallet_cli".to_string()]);
+        assert!(custodian_admits("configure", &r, &m("bitcoin_wallet_ui_backend")));
+        assert!(!custodian_admits("configure", &r, &m("bitcoin_wallet_ui")));
+        let both = Roles::from_file(Some(r#"{"custodians":["bitcoin_wallet_ui_backend","bitcoin_wallet_ui"]}"#));
+        assert_eq!(both.custodians, vec!["bitcoin_wallet_ui_backend".to_string()]);
     }
 
     #[test]
