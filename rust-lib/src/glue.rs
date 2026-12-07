@@ -1652,8 +1652,12 @@ impl BitcoinWalletBackendModule for BitcoinWalletBackendModuleImpl {
 
     fn on_context_ready(&self, ctx: &RustModuleContext) {
         let dir = PathBuf::from(&ctx.instance_persistence_path);
-        let roles = std::fs::read_to_string(dir.join("roles.json")).ok();
-        *self.roles.lock().unwrap_or_else(|e| e.into_inner()) = Roles::from_file(roles.as_deref());
+        let roles_file = dir.join("roles.json");
+        let (roles, note) = Roles::from_file(std::fs::read_to_string(&roles_file).ok().as_deref());
+        if let Some(note) = note {
+            eprintln!("bitcoin_wallet_backend: {}: {note}", roles_file.display());
+        }
+        *self.roles.lock().unwrap_or_else(|e| e.into_inner()) = roles;
         {
             let mut g = lock(&self.inner);
             // A local test chain, for test harnesses only; the core and node module read the same file.

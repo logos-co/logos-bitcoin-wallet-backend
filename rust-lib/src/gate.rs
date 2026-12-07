@@ -3,8 +3,19 @@
 
 use serde::Deserialize;
 
-/// The wallet app holds the custodian role until `configure` says otherwise.
-pub const DEFAULT_CUSTODIAN: &str = "bitcoin_wallet_ui";
+/// The wallet app's backend, which runs as a core module under this name, holds the custodian
+/// role until `configure` says otherwise. The app's view reaches the wallet only through it.
+pub const DEFAULT_CUSTODIAN: &str = "bitcoin_wallet_ui_backend";
+
+/// The app's view, which holds no role. Up to 0.2.0 the app's backend ran in ui-host under this
+/// name, so a roles document written then names it.
+pub const APP_VIEW: &str = "bitcoin_wallet_ui";
+
+/// Why a roles document naming the view is refused, or the name left out of a roles file, and
+/// what to do about it.
+pub const APP_VIEW_NAMED: &str = "bitcoin_wallet_ui is the Bitcoin wallet app's view and holds \
+    no role: name the app's backend, bitcoin_wallet_ui_backend, instead. A roles.json written up \
+    to 0.2.0 names the view; replace the name in it, then reload bitcoin_wallet_backend";
 
 /// Every refusal, byte for byte; `json!` would sort the keys.
 pub const NOT_AUTHORIZED: &str = r#"{"ok":false,"error":"not authorized"}"#;
@@ -93,29 +104,38 @@ struct RolesWire {
     custodians: RoleWire,
 }
 
+/// A roles document's custodians: trimmed, deduplicated, blanks dropped.
+fn holders(doc: &str) -> Result<Vec<String>, String> {
+    let v: serde_json::Value = serde_json::from_str(doc).map_err(|e| format!("bad roles document: {e}"))?;
+    if !v.is_object() {
+        return Err("roles document must be an object".into());
+    }
+    let wire: RolesWire = serde_json::from_value(v).map_err(|e| format!("bad roles document: {e}"))?;
+    Ok(wire.custodians.into_holders())
+}
+
 impl Roles {
     /// Replaces the custodian set. Total, not a patch: `{}` leaves nobody holding it. A
-    /// malformed document or an unknown key is refused and the roles in force stay.
+    /// malformed document, an unknown key or the app's view is refused and the roles in force stay.
     pub fn configure(&mut self, doc: &str) -> Result<(), String> {
-        let v: serde_json::Value = serde_json::from_str(doc).map_err(|e| format!("bad roles document: {e}"))?;
-        if !v.is_object() {
-            return Err("roles document must be an object".into());
+        let custodians = holders(doc)?;
+        if custodians.iter().any(|n| n == APP_VIEW) {
+            return Err(APP_VIEW_NAMED.into());
         }
-        let wire: RolesWire = serde_json::from_value(v).map_err(|e| format!("bad roles document: {e}"))?;
-        self.custodians = wire.custodians.into_holders();
+        self.custodians = custodians;
         Ok(())
     }
 
-    /// Roles at load: no file means the defaults; an unreadable one means nobody.
-    pub fn from_file(contents: Option<&str>) -> Self {
-        match contents {
-            None => Self::default(),
-            Some(text) => {
-                let mut r = Self { custodians: vec![] };
-                if r.configure(text).is_err() {
-                    return Self { custodians: vec![] };
-                }
-                r
+    /// Roles at load: no file means the defaults; an unreadable one means nobody. The app's view
+    /// is left out, with the note to log.
+    pub fn from_file(contents: Option<&str>) -> (Self, Option<&'static str>) {
+        let Some(text) = contents else { return (Self::default(), None) };
+        match holders(text) {
+            Err(_) => (Self { custodians: vec![] }, None),
+            Ok(mut custodians) => {
+                let named = custodians.iter().any(|n| n == APP_VIEW);
+                custodians.retain(|n| n != APP_VIEW);
+                (Self { custodians }, named.then_some(APP_VIEW_NAMED))
             }
         }
     }
@@ -208,9 +228,19 @@ mod tests {
     #[test]
     fn defaults_admit_the_app_only() {
         let r = Roles::default();
-        assert!(custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui")));
+        assert!(custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui_backend")));
         assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_cli")));
         assert!(!custodian_admits("configure", &r, &m("some_dapp")));
+    }
+
+    // The app's backend, not its view: the view has no business calling the wallet directly.
+    #[test]
+    fn the_app_backend_not_its_view() {
+        let r = Roles::default();
+        assert!(custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui_backend")));
+        for who in [m("bitcoin_wallet_ui"), m("bitcoin_wallet_ui_backend_x"), m("bitcoin_wallet_ui_backends")] {
+            assert!(!custodian_admits("open_wallet", &r, &who), "{who:?}");
+        }
     }
 
     #[test]
@@ -223,23 +253,23 @@ mod tests {
         assert_eq!(r, Roles::default(), "a refused document leaves the roles in force");
         r.configure(r#"{"custodians":"bitcoin_wallet_cli"}"#).unwrap();
         assert_eq!(r.custodians, vec!["bitcoin_wallet_cli".to_string()]);
-        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui")), "the app was not restated");
+        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui_backend")), "the app was not restated");
         r.configure(r#"{"custodians":[" a ","a","",  "b"]}"#).unwrap();
         assert_eq!(r.custodians, vec!["a".to_string(), "b".to_string()], "trimmed, deduplicated, blanks dropped");
         r.configure("{}").unwrap();
         assert!(r.custodians.is_empty(), "an empty document is nobody");
-        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui")));
+        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui_backend")));
     }
 
     #[test]
     fn the_host_anchor_and_strangers_are_refused_everywhere() {
         let mut r = Roles::default();
-        r.configure(r#"{"custodians":["bitcoin_wallet_ui","core","capability_module",""]}"#).unwrap();
+        r.configure(r#"{"custodians":["bitcoin_wallet_ui_backend","core","capability_module",""]}"#).unwrap();
         let strangers = [
             Caller::HostAnchor,
             Caller::Unknown,
-            Caller::Derived { parent: "bitcoin_wallet_ui".into(), leaf: "x".into() },
-            Caller::Operator("bitcoin_wallet_ui".into()),
+            Caller::Derived { parent: "bitcoin_wallet_ui_backend".into(), leaf: "x".into() },
+            Caller::Operator("bitcoin_wallet_ui_backend".into()),
             m(""),
         ];
         for who in &strangers {
@@ -249,7 +279,7 @@ mod tests {
             for method in REQUESTER_METHODS {
                 assert!(!requester_admits(method, who), "{method} {who:?}");
             }
-            assert!(!canceller_admits(&r, who, "bitcoin_wallet_ui"), "{who:?}");
+            assert!(!canceller_admits(&r, who, "bitcoin_wallet_ui_backend"), "{who:?}");
         }
         assert!(requester_admits("request_send", &m("some_dapp")));
         assert!(!requester_admits("open_wallet", &m("some_dapp")), "a request method only");
@@ -258,16 +288,16 @@ mod tests {
     #[test]
     fn a_method_the_registry_does_not_name_is_refused_even_for_the_holder() {
         let r = Roles::default();
-        assert!(!custodian_admits("balances", &r, &m("bitcoin_wallet_ui")));
-        assert!(!custodian_admits("open_walet", &r, &m("bitcoin_wallet_ui")), "a typo fails closed");
-        assert!(!custodian_admits("approve_send", &r, &m("bitcoin_wallet_ui")), "approval is the signer app's");
+        assert!(!custodian_admits("balances", &r, &m("bitcoin_wallet_ui_backend")));
+        assert!(!custodian_admits("open_walet", &r, &m("bitcoin_wallet_ui_backend")), "a typo fails closed");
+        assert!(!custodian_admits("approve_send", &r, &m("bitcoin_wallet_ui_backend")), "approval is the signer app's");
     }
 
     #[test]
     fn the_requester_or_a_custodian_may_cancel() {
         let r = Roles::default();
         assert!(canceller_admits(&r, &m("some_dapp"), "some_dapp"));
-        assert!(canceller_admits(&r, &m("bitcoin_wallet_ui"), "some_dapp"));
+        assert!(canceller_admits(&r, &m("bitcoin_wallet_ui_backend"), "some_dapp"));
         assert!(!canceller_admits(&r, &m("other_dapp"), "some_dapp"));
         assert!(!canceller_admits(&r, &m("other_dapp"), ""), "a send with no requester is the custodian's");
     }
@@ -284,12 +314,37 @@ mod tests {
         }
     }
 
+    // 0.2.0's documented enrolment names the view: refused, saying what to name instead.
+    #[test]
+    fn configure_refuses_the_app_s_view() {
+        let mut r = Roles::default();
+        for doc in [r#"{"custodians":["bitcoin_wallet_ui","bitcoin_wallet_cli"]}"#, r#"{"custodians":" bitcoin_wallet_ui "}"#] {
+            assert_eq!(r.configure(doc), Err(APP_VIEW_NAMED.to_string()), "{doc}");
+            assert_eq!(r, Roles::default(), "the roles in force stay");
+        }
+    }
+
+    // A roles file from 0.2.0 names the view, not the backend: the view is left out and the note
+    // logged, so nothing holds a role under the view's name and the log says what to change.
+    #[test]
+    fn a_roles_file_naming_the_view_leaves_it_out() {
+        let (r, note) = Roles::from_file(Some(r#"{"custodians":["bitcoin_wallet_ui","bitcoin_wallet_cli"]}"#));
+        assert_eq!(r.custodians, vec!["bitcoin_wallet_cli".to_string()]);
+        assert_eq!(note, Some(APP_VIEW_NAMED));
+        assert!(!custodian_admits("configure", &r, &m("bitcoin_wallet_ui")));
+        assert!(!custodian_admits("configure", &r, &m("bitcoin_wallet_ui_backend")), "not translated");
+        let (r, note) = Roles::from_file(Some(r#"{"custodians":["bitcoin_wallet_ui_backend","bitcoin_wallet_cli"]}"#));
+        assert_eq!(r.custodians.len(), 2);
+        assert_eq!(note, None);
+    }
+
     #[test]
     fn roles_file() {
-        assert_eq!(Roles::from_file(None), Roles::default());
-        assert_eq!(Roles::from_file(Some(r#"{"custodians":["a"]}"#)).custodians, vec!["a".to_string()]);
-        assert!(Roles::from_file(Some("{")).custodians.is_empty(), "a torn file admits nobody");
-        assert!(Roles::from_file(Some(r#"{"custodians":["a"],"x":1}"#)).custodians.is_empty());
+        let custodians = |text: Option<&str>| Roles::from_file(text).0.custodians;
+        assert_eq!(Roles::from_file(None), (Roles::default(), None));
+        assert_eq!(custodians(Some(r#"{"custodians":["a"]}"#)), vec!["a".to_string()]);
+        assert!(custodians(Some("{")).is_empty(), "a torn file admits nobody");
+        assert!(custodians(Some(r#"{"custodians":["a"],"x":1}"#)).is_empty());
     }
 
     #[test]
