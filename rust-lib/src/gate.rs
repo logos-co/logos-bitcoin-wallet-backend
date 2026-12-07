@@ -7,15 +7,9 @@ use serde::Deserialize;
 /// role until `configure` says otherwise. The app's view reaches the wallet only through it.
 pub const DEFAULT_CUSTODIAN: &str = "bitcoin_wallet_ui_backend";
 
-/// The app's view, which holds no role. Up to 0.2.0 the app's backend ran in ui-host under this
-/// name, so a roles document written then names it.
-pub const APP_VIEW: &str = "bitcoin_wallet_ui";
-
-/// Why a roles document naming the view is refused, or the name left out of a roles file, and
-/// what to do about it.
-pub const APP_VIEW_NAMED: &str = "bitcoin_wallet_ui is the Bitcoin wallet app's view and holds \
-    no role: name the app's backend, bitcoin_wallet_ui_backend, instead. A roles.json written up \
-    to 0.2.0 names the view; replace the name in it, then reload bitcoin_wallet_backend";
+/// The app's view, whose name the app's backend had in ui-host up to 0.2.0. A roles.json saved
+/// then still names it, and is read as naming the backend.
+pub const FORMER_APP: &str = "bitcoin_wallet_ui";
 
 /// Every refusal, byte for byte; `json!` would sort the keys.
 pub const NOT_AUTHORIZED: &str = r#"{"ok":false,"error":"not authorized"}"#;
@@ -104,40 +98,56 @@ struct RolesWire {
     custodians: RoleWire,
 }
 
-/// A roles document's custodians: trimmed, deduplicated, blanks dropped.
-fn holders(doc: &str) -> Result<Vec<String>, String> {
-    let v: serde_json::Value = serde_json::from_str(doc).map_err(|e| format!("bad roles document: {e}"))?;
-    if !v.is_object() {
-        return Err("roles document must be an object".into());
-    }
-    let wire: RolesWire = serde_json::from_value(v).map_err(|e| format!("bad roles document: {e}"))?;
-    Ok(wire.custodians.into_holders())
-}
-
 impl Roles {
     /// Replaces the custodian set. Total, not a patch: `{}` leaves nobody holding it. A
-    /// malformed document, an unknown key or the app's view is refused and the roles in force stay.
+    /// malformed document or an unknown key is refused and the roles in force stay.
     pub fn configure(&mut self, doc: &str) -> Result<(), String> {
-        let custodians = holders(doc)?;
-        if custodians.iter().any(|n| n == APP_VIEW) {
-            return Err(APP_VIEW_NAMED.into());
+        let v: serde_json::Value = serde_json::from_str(doc).map_err(|e| format!("bad roles document: {e}"))?;
+        if !v.is_object() {
+            return Err("roles document must be an object".into());
         }
-        self.custodians = custodians;
+        let wire: RolesWire = serde_json::from_value(v).map_err(|e| format!("bad roles document: {e}"))?;
+        self.custodians = wire.custodians.into_holders();
         Ok(())
     }
 
-    /// Roles at load: no file means the defaults; an unreadable one means nobody. The app's view
-    /// is left out, with the note to log.
-    pub fn from_file(contents: Option<&str>) -> (Self, Option<&'static str>) {
-        let Some(text) = contents else { return (Self::default(), None) };
-        match holders(text) {
-            Err(_) => (Self { custodians: vec![] }, None),
-            Ok(mut custodians) => {
-                let named = custodians.iter().any(|n| n == APP_VIEW);
-                custodians.retain(|n| n != APP_VIEW);
-                (Self { custodians }, named.then_some(APP_VIEW_NAMED))
+    /// Roles at load: no file means the defaults; an unreadable one means nobody.
+    pub fn from_file(contents: Option<&str>) -> Self {
+        Self::load(contents).0
+    }
+
+    /// from_file, and whether the file named the app's view. The view is read as its backend:
+    /// the view calls nothing here any more, and configure needs the custodian, so a device
+    /// upgraded with such a file would otherwise be locked out.
+    pub fn load(contents: Option<&str>) -> (Self, bool) {
+        let Some(text) = contents else { return (Self::default(), false) };
+        let mut r = Self { custodians: vec![] };
+        if r.configure(text).is_err() {
+            return (Self { custodians: vec![] }, false);
+        }
+        let mut renamed = false;
+        let mut out: Vec<String> = Vec::with_capacity(r.custodians.len());
+        for n in r.custodians.drain(..) {
+            let n = if n == FORMER_APP {
+                renamed = true;
+                DEFAULT_CUSTODIAN.to_string()
+            } else {
+                n
+            };
+            if !out.contains(&n) {
+                out.push(n);
             }
         }
+        r.custodians = out;
+        (r, renamed)
+    }
+
+    /// What to log when the file at `path` named the app's view.
+    pub fn former_app_note(path: &str) -> String {
+        format!(
+            "{path} names {FORMER_APP}, the app's view; it is read as {DEFAULT_CUSTODIAN}. \
+             Edit the file to name {DEFAULT_CUSTODIAN} to make this permanent."
+        )
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -314,37 +324,32 @@ mod tests {
         }
     }
 
-    // 0.2.0's documented enrolment names the view: refused, saying what to name instead.
+    // A roles.json saved up to 0.2.0 names the view, which can call nothing here any more: on load
+    // it names the backend, so an upgraded device isn't locked out, and the load says so.
     #[test]
-    fn configure_refuses_the_app_s_view() {
-        let mut r = Roles::default();
-        for doc in [r#"{"custodians":["bitcoin_wallet_ui","bitcoin_wallet_cli"]}"#, r#"{"custodians":" bitcoin_wallet_ui "}"#] {
-            assert_eq!(r.configure(doc), Err(APP_VIEW_NAMED.to_string()), "{doc}");
-            assert_eq!(r, Roles::default(), "the roles in force stay");
-        }
-    }
+    fn a_saved_file_naming_the_view_names_its_backend() {
+        let (r, renamed) = Roles::load(Some(r#"{"custodians":["bitcoin_wallet_ui","bitcoin_wallet_cli"]}"#));
+        assert!(renamed);
+        assert_eq!(r.custodians, vec!["bitcoin_wallet_ui_backend".to_string(), "bitcoin_wallet_cli".to_string()]);
+        assert!(custodian_admits("configure", &r, &m("bitcoin_wallet_ui_backend")));
+        assert!(!custodian_admits("open_wallet", &r, &m("bitcoin_wallet_ui")));
+        let (both, _) = Roles::load(Some(r#"{"custodians":["bitcoin_wallet_ui","bitcoin_wallet_ui_backend"]}"#));
+        assert_eq!(both.custodians, vec!["bitcoin_wallet_ui_backend".to_string()]);
 
-    // A roles file from 0.2.0 names the view, not the backend: the view is left out and the note
-    // logged, so nothing holds a role under the view's name and the log says what to change.
-    #[test]
-    fn a_roles_file_naming_the_view_leaves_it_out() {
-        let (r, note) = Roles::from_file(Some(r#"{"custodians":["bitcoin_wallet_ui","bitcoin_wallet_cli"]}"#));
-        assert_eq!(r.custodians, vec!["bitcoin_wallet_cli".to_string()]);
-        assert_eq!(note, Some(APP_VIEW_NAMED));
-        assert!(!custodian_admits("configure", &r, &m("bitcoin_wallet_ui")));
-        assert!(!custodian_admits("configure", &r, &m("bitcoin_wallet_ui_backend")), "not translated");
-        let (r, note) = Roles::from_file(Some(r#"{"custodians":["bitcoin_wallet_ui_backend","bitcoin_wallet_cli"]}"#));
-        assert_eq!(r.custodians.len(), 2);
-        assert_eq!(note, None);
+        // Nothing to say for the defaults, a file naming the backend, or an unreadable one.
+        assert!(!Roles::load(None).1);
+        assert!(!Roles::load(Some(r#"{"custodians":["bitcoin_wallet_ui_backend","bitcoin_wallet_cli"]}"#)).1);
+        assert!(!Roles::load(Some("{")).1);
+        let note = Roles::former_app_note("/data/roles.json");
+        assert!(note.contains("/data/roles.json") && note.contains("bitcoin_wallet_ui_backend"), "{note}");
     }
 
     #[test]
     fn roles_file() {
-        let custodians = |text: Option<&str>| Roles::from_file(text).0.custodians;
-        assert_eq!(Roles::from_file(None), (Roles::default(), None));
-        assert_eq!(custodians(Some(r#"{"custodians":["a"]}"#)), vec!["a".to_string()]);
-        assert!(custodians(Some("{")).is_empty(), "a torn file admits nobody");
-        assert!(custodians(Some(r#"{"custodians":["a"],"x":1}"#)).is_empty());
+        assert_eq!(Roles::from_file(None), Roles::default());
+        assert_eq!(Roles::from_file(Some(r#"{"custodians":["a"]}"#)).custodians, vec!["a".to_string()]);
+        assert!(Roles::from_file(Some("{")).custodians.is_empty(), "a torn file admits nobody");
+        assert!(Roles::from_file(Some(r#"{"custodians":["a"],"x":1}"#)).custodians.is_empty());
     }
 
     #[test]

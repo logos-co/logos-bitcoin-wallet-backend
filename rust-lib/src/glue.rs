@@ -1652,10 +1652,10 @@ impl BitcoinWalletBackendModule for BitcoinWalletBackendModuleImpl {
 
     fn on_context_ready(&self, ctx: &RustModuleContext) {
         let dir = PathBuf::from(&ctx.instance_persistence_path);
-        let roles_file = dir.join("roles.json");
-        let (roles, note) = Roles::from_file(std::fs::read_to_string(&roles_file).ok().as_deref());
-        if let Some(note) = note {
-            eprintln!("bitcoin_wallet_backend: {}: {note}", roles_file.display());
+        let roles_path = dir.join("roles.json");
+        let (roles, renamed) = Roles::load(std::fs::read_to_string(&roles_path).ok().as_deref());
+        if renamed {
+            eprintln!("bitcoin_wallet_backend: {}", Roles::former_app_note(&roles_path.display().to_string()));
         }
         *self.roles.lock().unwrap_or_else(|e| e.into_inner()) = roles;
         {

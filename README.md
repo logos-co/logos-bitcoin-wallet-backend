@@ -33,25 +33,16 @@ headless CLI, write the file named by `caller_identity`'s `rolesFile`, then run
 
 A refused call answers exactly `{"ok":false,"error":"not authorized"}`.
 
-`bitcoin_wallet_ui`, the app's view, is never a custodian: `configure` refuses a document naming
-it, and a `roles.json` naming it is read without it.
-
-### The app is refused after upgrading from 0.2.0
-
-The app answers `not authorized` when it opens a wallet, switches networks or changes the
-sources, and the log at load says:
+Upgrading from 0.2.0, whose app ran its backend in ui-host as `bitcoin_wallet_ui`: a `roles.json`
+written then names `bitcoin_wallet_ui`. It is read as `bitcoin_wallet_ui_backend` in its place, so
+the app keeps its role, and the module logs the file's path:
 
 ```
-bitcoin_wallet_backend: <dir>/roles.json: bitcoin_wallet_ui is the Bitcoin wallet app's view and holds no role: …
+bitcoin_wallet_backend: <dir>/roles.json names bitcoin_wallet_ui, the app's view; it is read as bitcoin_wallet_ui_backend. Edit the file to name bitcoin_wallet_ui_backend to make this permanent.
 ```
 
-Up to 0.2.0 the app's backend ran in ui-host as `bitcoin_wallet_ui`, and 0.2.0's enrolment wrote
-that name to `roles.json`. It now runs as the core module `bitcoin_wallet_ui_backend`, and the old
-name is not read as the new one. Only a device whose `roles.json` was written, to enrol the CLI
-for one, has this; with no file the app's backend is the custodian. In `roles.json`, at
-`caller_identity`'s `rolesFile`, replace `bitcoin_wallet_ui` with `bitcoin_wallet_ui_backend`,
-then run `logosctl module reload bitcoin_wallet_backend`. Deleting the file instead leaves the app
-the only custodian.
+Edit the file to name `bitcoin_wallet_ui_backend` to make this permanent; the next `configure`
+also rewrites it.
 
 ## Opening a wallet
 
